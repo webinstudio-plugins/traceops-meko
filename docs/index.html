@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceOps — Self-Learning YugabyteDB &amp; Postgres War-Room (Meko MCP)</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">YB</div>
+      <div>
+        <h1>TraceOps <span class="badge-accent">Meko Shared Memory</span></h1>
+        <p class="subtitle">Self-Learning Postgres &amp; YugabyteDB Incident War-Room</p>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <span id="runtime-badge" class="pill pill-neutral">Initializing...</span>
+      <button id="btn-run-cold" class="btn btn-primary" type="button">1. Cold Start (INC-201)</button>
+      <button id="btn-promote-top" class="btn btn-amber" type="button" disabled>2. Promote Rule (memory_promote)</button>
+      <button id="btn-run-warm" class="btn btn-success" type="button">3. Warm Recall (INC-202)</button>
+      <button id="btn-reset" class="btn btn-ghost" type="button">Reset</button>
+    </div>
+  </header>
+
+  <main class="warroom-grid">
+    <!-- Panel 1: Agent Handoff & Live Meko MCP Tool Log -->
+    <section class="panel" id="panel-handoff">
+      <div class="panel-header">
+        <div>
+          <span class="panel-kicker">Panel 01</span>
+          <h2>Agent Handoff &amp; Live Meko MCP Log</h2>
+        </div>
+        <span id="tool-count-pill" class="pill pill-blue">0 MCP calls</span>
+      </div>
+
+      <div class="split-vertical">
+        <div class="subblock">
+          <div class="subblock-title">3-Agent Incident Execution Timeline</div>
+          <div id="agent-timeline" class="timeline-list">
+            <div class="empty-state">Click <strong>1. Cold Start (INC-201)</strong> to watch Triage, Patch, and Postmortem agents collaborate on Meko.</div>
+          </div>
+        </div>
+
+        <div class="subblock">
+          <div class="subblock-title">Meko MCP Tool Calls <span class="muted">(click row for JSON-RPC 2.0 envelope)</span></div>
+          <div id="mcp-log-list" class="mcp-log-list"></div>
+          <pre id="mcp-inspector" class="code-box compact-code">{ "info": "Select any Meko MCP tool call above to inspect the exact JSON-RPC 2.0 payload &amp; result." }</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 2: Interactive Decision Trace Graph -->
+    <section class="panel" id="panel-trace">
+      <div class="panel-header">
+        <div>
+          <span class="panel-kicker">Panel 02</span>
+          <h2>Decision Trace Graph (Causal Lineage)</h2>
+        </div>
+        <div class="legend">
+          <span class="dot dot-red"></span>Rejected
+          <span class="dot dot-green"></span>Verified
+          <span class="dot dot-blue"></span>Promoted
+        </div>
+      </div>
+
+      <div class="svg-wrap">
+        <svg id="trace-svg" viewBox="0 0 640 230" role="img" aria-label="Decision Trace Causal Graph"></svg>
+      </div>
+
+      <div class="subblock-title">Captured Decision Traces <span class="muted">(Rejected hypotheses prevent repeat dead ends)</span></div>
+      <div id="trace-cards" class="trace-cards">
+        <div class="empty-state">No decision traces captured yet.</div>
+      </div>
+    </section>
+
+    <!-- Panel 3: Meko Datapack Inspector + Human-in-the-Loop Promote -->
+    <section class="panel" id="panel-datapack">
+      <div class="panel-header">
+        <div>
+          <span class="panel-kicker">Panel 03</span>
+          <h2>Meko Datapack Inspector</h2>
+        </div>
+        <code id="datapack-id-pill" class="code-pill">traceops-yugabyte-warroom</code>
+      </div>
+
+      <div id="datapack-stats" class="stat-strip"></div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="memories" type="button">Memories (Private / Shared)</button>
+        <button class="tab" data-tab="kb" type="button">Knowledge Base</button>
+        <button class="tab" data-tab="artifacts" type="button">SQL &amp; JSON Artifacts</button>
+      </div>
+
+      <div id="datapack-tab-body" class="tab-body"></div>
+    </section>
+
+    <!-- Panel 4: Before vs After Benchmark + Live SQL Analyzer -->
+    <section class="panel" id="panel-benchmark">
+      <div class="panel-header">
+        <div>
+          <span class="panel-kicker">Panel 04</span>
+          <h2>Self-Learning Benchmark &amp; Live SQL Triage</h2>
+        </div>
+        <span id="savings-pill" class="pill pill-green">Run INC-201 &amp; INC-202</span>
+      </div>
+
+      <div id="benchmark-kpis" class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Tokens (Cold vs Warm)</div>
+          <div class="kpi-value" id="kpi-tokens">—</div>
+          <div class="kpi-sub" id="kpi-tokens-sub">Waiting for benchmark</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Resolution Steps</div>
+          <div class="kpi-value" id="kpi-steps">—</div>
+          <div class="kpi-sub" id="kpi-steps-sub">Triage &rarr; Patch</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Dead Ends Repeated</div>
+          <div class="kpi-value" id="kpi-deadends">—</div>
+          <div class="kpi-sub" id="kpi-deadends-sub">Rejected trace guard</div>
+        </div>
+      </div>
+
+      <div id="token-bars" class="bar-chart"></div>
+
+      <div class="analyzer-box">
+        <div class="analyzer-header">
+          <span class="subblock-title">Live Postgres / YugabyteDB SQL &amp; EXPLAIN Analyzer</span>
+          <div class="preset-btns">
+            <button id="btn-preset-hazard" class="btn-mini" type="button">Load Hazard Sample</button>
+            <button id="btn-preset-safe" class="btn-mini" type="button">Load Safe Sample</button>
+          </div>
+        </div>
+        <textarea id="sql-input" rows="4" spellcheck="false" aria-label="SQL Migration Input"></textarea>
+        <textarea id="explain-input" rows="2" spellcheck="false" aria-label="EXPLAIN ANALYZE Input"></textarea>
+        <div class="analyzer-actions">
+          <button id="btn-analyze-sql" class="btn btn-primary" type="button">Analyze SQL with Meko Context</button>
+        </div>
+        <div id="sql-analysis-output" class="analysis-output"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

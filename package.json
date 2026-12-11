@@ -1,0 +1,24 @@
+{
+  "name": "traceops-meko",
+  "version": "1.0.0",
+  "description": "TraceOps — Self-Learning Postgres & YugabyteDB Incident War-Room powered by Meko Shared Memory & Decision Traces",
+  "type": "module",
+  "main": "src/orchestrator.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "meko",
+    "yugabytedb",
+    "postgresql",
+    "mcp",
+    "shared-memory",
+    "multi-agent",
+    "contextcon"
+  ],
+  "license": "MIT"
+}
