@@ -1,8 +1,8 @@
-# TraceOps — Self-Learning Postgres & YugabyteDB Incident War-Room (Meko Shared Memory)
+﻿# TraceOps ??Self-Learning Postgres & YugabyteDB Incident War-Room (Meko Shared Memory)
 
 **ContextCon: Remember Everything (YugabyteDB / Meko)** solo entry built with **Node.js `>=22`**, **zero npm dependencies**, and a `$0` **GitHub Pages** live interactive War-Room UI.
 
-> **Core Thesis:** Most multi-agent incident responders start every outage with amnesia — repeating failed hypotheses, burning context tokens, and missing cross-service patterns. **TraceOps** gives a 3-agent SRE team (`Triage` → `Patch & Verify` → `Postmortem`) persistent **Meko Shared Memory**, explicit **Rejected Decision Traces**, **Human-in-the-Loop `memory_promote`**, and real **PostgreSQL / YugabyteDB SQL + `EXPLAIN (ANALYZE, BUFFERS)` safety analysis**.
+> **Core Thesis:** Most multi-agent incident responders start every outage with amnesia ??repeating failed hypotheses, burning context tokens, and missing cross-service patterns. **TraceOps** gives a 3-agent SRE team (`Triage` ??`Patch & Verify` ??`Postmortem`) persistent **Meko Shared Memory**, explicit **Rejected Decision Traces**, **Human-in-the-Loop `memory_promote`**, and real **PostgreSQL / YugabyteDB SQL + `EXPLAIN (ANALYZE, BUFFERS)` safety analysis**.
 
 ---
 
@@ -91,3 +91,8 @@ Serve the `docs/` directory directly via GitHub Pages (e.g. `https://webinstudio
 - [x] Real PostgreSQL / YugabyteDB SQL & `EXPLAIN (ANALYZE, BUFFERS)` safety analyzer
 - [x] Quantitative `track_token_usage` proof (`9,420 -> 2,680`, `-71.5%`)
 - [x] Zero-dependency Node `>=22` test suite (`node --test tests/*.test.mjs`) + static `docs/` GitHub Pages UI
+
+## Live Demo & Video
+- **Live Interactive War-Room (GitHub Pages):** https://webinstudio-plugins.github.io/traceops-meko/
+- **Live Demo Video (YouTube):** https://youtu.be/ZtC0dKMYQ9c
+
