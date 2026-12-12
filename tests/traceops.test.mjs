@@ -5,7 +5,7 @@ import { analyzePostgresWorkload } from '../src/pg-analyzer.mjs';
 import { TraceOpsOrchestrator } from '../src/orchestrator.mjs';
 
 test('MekoClient supports all 14 official yugabyte/meko MCP tool names and JSON-RPC 2.0 envelope', async () => {
-  const client = new MekoClient({ defaultDatapackId: 'dp-test' });
+  const client = new MekoClient({ mcpUrl: '', defaultDatapackId: 'dp-test' });
   assert.equal(OFFICIAL_MEKO_TOOLS.length, 14);
 
   const dp = await client.callTool('datapack_create', { datapack_id: 'dp-test', name: 'Test Datapack' });
@@ -107,7 +107,7 @@ test('pg-analyzer catches BIGSERIAL hot-shard, non-concurrent index lock, ALTER 
 });
 
 test('Full Cold-Start (INC-201) -> memory_promote -> Warm-Recall (INC-202) proves >60% token reduction and 0 dead ends', async () => {
-  const orchestrator = new TraceOpsOrchestrator();
+  const orchestrator = new TraceOpsOrchestrator({ mcpUrl: '' });
 
   const cold = await orchestrator.runIncident('INC-201', { autoPromote: false });
   assert.equal(cold.stepsCount, 6);
@@ -115,10 +115,12 @@ test('Full Cold-Start (INC-201) -> memory_promote -> Warm-Recall (INC-202) prove
   assert.equal(cold.totalTokens, 9420);
   assert.ok(cold.candidateMemoryId);
 
-  const promotion = await orchestrator.promoteMemory(cold.candidateMemoryId, {
+  // Each rejected trace requires explicit review alongside the verified fix.
+  const promotions = await orchestrator.promoteMemories(cold.candidateMemoryIds, {
     approvedBy: 'sre-lead@traceops'
   });
-  assert.equal(promotion.newScope, 'shared');
+  assert.equal(promotions.length, 3);
+  for (const promotion of promotions) assert.equal(promotion.newScope, 'shared');
 
   const warm = await orchestrator.runIncident('INC-202');
   assert.equal(warm.sharedRecallHit, true);

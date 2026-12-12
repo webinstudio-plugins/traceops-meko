@@ -1,0 +1,23 @@
+# Credentials and local state
+.env
+.env.*
+!.env.example
+.local/
+.qa/
+node_modules/
+coverage/
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# Keep the original local submission media outside Git.
+*.mp4
+*.mp3
+*.zip
+*.pdf
+demo_frames_2026/
+codex_traceops_v2_report.md

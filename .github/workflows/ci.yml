@@ -1,0 +1,67 @@
+name: TraceOps CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  NVIDIA_VISIBLE_DEVICES: "none"
+
+jobs:
+  verify:
+    name: Node ${{ matrix.node }} · protocol, parity and Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Verify shared source bytes
+        run: node scripts/sync.mjs
+      - name: Run core, API, MCP and artifact tests
+        run: node --test tests/*.test.mjs
+      - name: Replay approved, synthetic benchmark fixtures
+        run: node scripts/benchmark.mjs --approve-fixtures
+      - name: Run CPU-only Chromium on static and API-backed views
+        run: |
+          google-chrome --version
+          node --test tests/browser.mjs
+
+  upstream:
+    name: Meko · isolated upstream MCP smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify the pinned CPU-only Meko release
+        run: |
+          set -euo pipefail
+          mkdir -p .qa/upstream
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://github.com/yugabyte/meko/releases/download/meko-v1.20261210.0/meko-1.20261210.0-linux-x64.tar.gz \
+            -o .qa/meko.tar.gz
+          echo 'f829b0c1c6a2fcb90a6ba266e19759fdf101e214fe32fe27e7fe8522ec767fb6  .qa/meko.tar.gz' | sha256sum -c -
+          tar --extract --gzip --file=.qa/meko.tar.gz --directory=.qa/upstream --strip-components=1
+          test -x .qa/upstream/bin/meko
+      - name: Exercise private isolation, actual promotion and warm recall against Meko
+        run: node scripts/meko-smoke.mjs --approve-fixtures

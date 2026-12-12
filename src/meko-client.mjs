@@ -1,617 +1,325 @@
-/**
- * Meko MCP JSON-RPC 2.0 Streamable-HTTP Client + Faithful Local Protocol Mirror.
- *
- * Official yugabyte/meko MCP tools implemented:
- *   datapack_create, datapack_list, datapack_describe,
- *   conversation_create, conversation_add_message, conversation_get,
- *   memory_add, memory_search, memory_promote,
- *   artifact_put, artifact_get,
- *   knowledgebase_search, context_search, track_token_usage
- *
- * Supports Meko Cloud (https://mcp.mekodata.ai/mcp), local `meko` binary (http://127.0.0.1:7777/mcp),
- * and deterministic zero-cost in-memory/browser mirror fallback when MEKO_MCP_URL is unset.
- */
+import { McpTransport } from './transport.mjs';
+import { base64, canRead, counts, newStore, simulate, unbase64, uuid } from './mirror.mjs';
+import { sha256 } from './integrity.mjs';
 
-export const OFFICIAL_MEKO_TOOLS = [
-  'datapack_create',
-  'datapack_list',
-  'datapack_describe',
-  'conversation_create',
-  'conversation_add_message',
-  'conversation_get',
-  'memory_add',
-  'memory_search',
-  'memory_promote',
-  'artifact_put',
-  'artifact_get',
-  'knowledgebase_search',
-  'context_search',
-  'track_token_usage'
-];
+export const MODE_LABEL = Object.freeze({
+  mirror: 'Deterministic Local Meko Protocol Mirror',
+  remote: 'Live Meko MCP Server (MEKO_MCP_URL)'
+});
 
-const DEFAULT_KB_DOCS = [
-  {
-    id: 'KB-001',
-    datapackId: 'traceops-yugabyte-warroom',
-    title: 'YugabyteDB Tablet Splitting, BIGSERIAL Hot-Sharding & Raft Leader Saturation',
-    tags: ['yugabyte', 'hot-shard', 'bigserial', 'serial', 'hash', 'tablet', 'raft', 'insert'],
-    content: 'Sequential BIGSERIAL or ASC primary keys route all inserts to the last tablet leader, creating CPU and Raft write bottlenecks. Replace with HASH sharding (PRIMARY KEY (tenant_id HASH, id ASC)) or UUIDv4 (gen_random_uuid()).'
-  },
-  {
-    id: 'KB-002',
-    datapackId: 'traceops-yugabyte-warroom',
-    title: 'PostgreSQL Lock Queue Contention & Non-Concurrent DDL Hazards',
-    tags: ['postgres', 'yugabyte', 'lock', 'access-exclusive', 'concurrently', 'alter', 'index', 'timeout'],
-    content: 'CREATE INDEX without CONCURRENTLY or ALTER TABLE ADD COLUMN DEFAULT without lock_timeout waits behind long transactions and blocks all incoming SELECT/UPDATE queries. Always set lock_timeout and use CREATE INDEX CONCURRENTLY.'
-  },
-  {
-    id: 'KB-003',
-    datapackId: 'traceops-yugabyte-warroom',
-    title: 'Connection Pool Saturation vs Underlying Query Latency Diagnosis',
-    tags: ['pool', 'hikaricp', 'pgbouncer', 'retry', 'seq-scan', 'p99', 'buffers'],
-    content: 'Increasing pool max_connections during a lock queue or 100k+ row Seq Scan amplifies contention. Always inspect pg_stat_activity wait_event and EXPLAIN (ANALYZE, BUFFERS) before tuning pool size.'
+// Only documented arguments cross the wire. Local review, incident and
+// visibility fields are policy inputs, not invented MCP parameters.
+const common = 'conversation_id datapack_id agent_id';
+const fields = {
+  datapack_create: 'name conversation_id folder_id datapack_id',
+  datapack_list: 'conversation_id query limit datapack_id',
+  datapack_describe: 'datapack_id include_status conversation_id',
+  conversation_create: 'agent_id title run_id metadata session_id datapack_id',
+  conversation_add_message: common + ' input output plan reasoning metadata seed',
+  conversation_get: common + ' include_messages limit offset',
+  memory_add: common + ' text metadata run_id',
+  memory_search: common + ' query limit run_id',
+  memory_promote: common + ' memory_ids',
+  artifact_put: common + ' filename content_base64 content_type',
+  artifact_get: common + ' content_hash',
+  knowledgebase_search: common + ' query limit',
+  context_search: common + ' query limit force_source',
+  track_token_usage: 'conversation_id name input_tokens output_tokens total_tokens model message_id datapack_id'
+};
+export const OFFICIAL_MEKO_TOOLS = Object.freeze(Object.keys(fields));
+
+export function validateUsage(options) {
+  const input = options.input_tokens ?? 0, output = options.output_tokens ?? 0;
+  const total = options.total_tokens ?? input + output;
+  if (![input, output, total].every(n => Number.isSafeInteger(n) && n >= 0) || total !== input + output) {
+    throw Error('Token counts must be nonnegative integers and sum to total_tokens');
   }
-];
-
-function tokenize(text) {
-  return String(text || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9_.-]+/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
+  return { input_tokens: input, output_tokens: output, total_tokens: total };
 }
 
-function scoreSemanticMatch(queryText, candidateText, candidateTags = [], boost = 1) {
-  const qTokens = tokenize(queryText);
-  if (qTokens.length === 0) return 0;
+const asMetadata = value => {
+  const data = typeof value === 'string' ? JSON.parse(value) : value ?? {};
+  if (typeof data !== 'object' || !data || Array.isArray(data)) throw Error('Expected a metadata object');
+  return data;
+};
+const need = (value, field) => {
+  if (typeof value !== 'string' || !value.trim()) throw Error(`Missing ${field}`);
+  return value;
+};
 
-  const docTokens = tokenize(candidateText);
-  const tagSet = new Set(candidateTags.map((t) => String(t).toLowerCase()));
-  const docFreq = new Map();
-  for (const tok of docTokens) {
-    docFreq.set(tok, (docFreq.get(tok) || 0) + 1);
+function argumentsFor(tool, options, live) {
+  const a = { ...options };
+  if (a.metadata != null) a.metadata = JSON.stringify(asMetadata(a.metadata));
+  if (tool === 'conversation_add_message') {
+    a.input ??= 'Incident handoff';
+    a.output ??= a.content;
+    need(a.output, 'output');
   }
-
-  let score = 0;
-  for (const qt of qTokens) {
-    if (tagSet.has(qt)) {
-      score += 2.6;
-    } else if ([...tagSet].some((tag) => tag.includes(qt) || qt.includes(tag))) {
-      score += 1.4;
-    }
-    const tf = docFreq.get(qt) || 0;
-    if (tf > 0) {
-      score += (1 + Math.log(1 + tf));
-    } else if (docTokens.some((dt) => dt.includes(qt) || qt.includes(dt))) {
-      score += 0.55;
-    }
+  if (tool === 'conversation_get') a.include_messages ??= true;
+  if (tool === 'memory_add') {
+    if (a.scope && a.scope !== 'private') throw Error('memory_add is private. Review and use memory_promote');
+    a.text = need(a.text ?? a.content, 'text');
+    a.metadata = JSON.stringify({ ...asMetadata(a.metadata), incidentId: a.incident_id, traceType: a.trace_type,
+      title: a.title, tags: a.tags, pair: a.pair, key: a.key, round: a.round });
   }
-
-  const normalized = (score / (qTokens.length * 2.2)) * boost;
-  return Number(Math.min(0.99, normalized).toFixed(3));
+  if (tool === 'artifact_put') {
+    a.filename = need(a.filename ?? a.name, 'filename');
+    a.content_base64 ??= base64(a.content ?? '');
+    a.content_type ??= a.mime_type || 'text/plain';
+  }
+  if (tool === 'artifact_get') a.content_hash = need(a.content_hash ?? a.artifact_id, 'content_hash');
+  if (tool === 'track_token_usage') {
+    Object.assign(a, validateUsage(a));
+    a.name ??= a.step || 'traceops';
+    a.model ??= 'traceops-protocol-fixture-v2';
+  }
+  if (tool.endsWith('_search')) {
+    a.query ??= '';
+    if (a.scope && !['shared','private','all'].includes(a.scope)) throw Error('Invalid search scope');
+    if (tool === 'context_search' && (live || a.scope === 'shared')) a.force_source = 'knowledge_base';
+    if (tool === 'context_search' && a.scope === 'private') a.force_source = 'memory';
+    if (tool === 'memory_search' && live) a.run_id = a.conversation_id;
+  }
+  if (tool === 'datapack_create') need(a.name, 'name');
+  if (tool !== 'conversation_create') need(a.conversation_id, 'conversation_id');
+  if (a.limit != null && (!Number.isSafeInteger(a.limit) || a.limit < (tool === 'datapack_list' ? 0 : 1))) {
+    throw Error('Invalid limit');
+  }
+  return Object.fromEntries(fields[tool].split(' ').filter(k => a[k] != null && !(k === 'datapack_id' && !a[k]))
+    .map(k => [k, a[k]]));
 }
 
-function makeId(prefix) {
-  const uuid = globalThis.crypto?.randomUUID
-    ? globalThis.crypto.randomUUID().slice(0, 8)
-    : Math.random().toString(36).slice(2, 10);
-  return `${prefix}-${uuid}`;
+function searchView(store, tool, data, options) {
+  const byId = new Map(store.memories.filter(m => canRead(m, options)).map(m => [m.memoryId, m]));
+  const inputs = tool === 'context_search' ? data.results : {};
+  // A zero-hit Go slice may serialize as null. A missing key is still a bad response.
+  const list = data.results === null ? [] : data.results;
+  const kb = tool === 'knowledgebase_search' ? list : inputs?.knowledge_base ?? [];
+  const rows = tool === 'memory_search' ? list : inputs?.memory ?? [];
+  if (!Array.isArray(rows) || !Array.isArray(kb) || (tool === 'context_search' &&
+    (!inputs || typeof inputs !== 'object' || Array.isArray(inputs) ||
+      !['memory','knowledge_base','conversation'].some(key => Object.hasOwn(inputs,key))))) {
+    throw Error('Invalid search response');
+  }
+  const found = new Map();
+  const documents = [];
+  for (const row of rows) {
+    const m = byId.get(row.id);
+    if (m) found.set(row.id, { ...m, score: row.score ?? null });
+  }
+  for (const row of kb) {
+    const id = row.metadata_filters?.memory_id;
+    if (id || row.metadata_filters?.source === 'memory') {
+      const m = byId.get(id);
+      if (m?.scope === 'shared') found.set(id, { ...m, score: row.rerank_score ?? null });
+    } else {
+      documents.push({ id: row.id, content: row.chunk_text, score: row.rerank_score ?? null, source: 'knowledge_base' });
+    }
+  }
+  const memories = [...found.values()];
+  const results = [...memories.map(m => ({ ...m, source: 'memory', id: m.memoryId, snippet: m.content })), ...documents];
+  return { datapackId: options.datapack_id, query: options.query || '', results, memories, documents,
+    count: results.length, sharedRecallHit: memories.some(m => m.scope === 'shared') };
 }
 
 export class MekoClient {
-  /**
-   * @param {object} [options]
-   * @param {string} [options.mcpUrl] e.g. https://mcp.mekodata.ai/mcp or http://127.0.0.1:7777/mcp
-   * @param {string} [options.token] Bearer token for Meko MCP server
-   * @param {string} [options.defaultDatapackId]
-   * @param {boolean} [options.fallbackToMirror]
-   */
   constructor(options = {}) {
-    const env = typeof process !== 'undefined' && process.env ? process.env : {};
-    this.mcpUrl = options.mcpUrl ?? env.MEKO_MCP_URL ?? '';
-    this.token = options.token ?? env.MEKO_TOKEN ?? '';
-    this.defaultDatapackId = options.defaultDatapackId ?? env.MEKO_DATAPACK_ID ?? 'traceops-yugabyte-warroom';
-    this.fallbackToMirror = options.fallbackToMirror ?? true;
-    this._rpcSeq = 0;
+    const env = globalThis.process?.env ?? {};
+    this.transport = new McpTransport({ ...options, mcpUrl: options.mcpUrl ?? env.MEKO_MCP_URL,
+      token: options.token ?? env.MEKO_TOKEN });
+    this.mcpUrl = this.transport.url;
+    this.defaultDatapackId = options.defaultDatapackId ?? (env.MEKO_DATAPACK_ID ||
+      (this.mcpUrl ? '' : uuid('traceops-yugabyte-warroom')));
+    this.reportUsage = options.reportUsage ?? env.MEKO_REPORT_BENCHMARK_USAGE === '1';
     this.resetMirror();
   }
 
   resetMirror() {
-    this.mirror = {
-      datapacks: new Map(),
-      conversations: new Map(),
-      memories: [],
-      artifacts: new Map(),
-      knowledgeBase: DEFAULT_KB_DOCS.map((d) => ({ ...d, tags: [...d.tags] })),
-      decisionTraces: [],
-      tokenUsage: [],
-      toolLog: []
-    };
+    this.transport.reset();
+    this.mirror = newStore(this.transport.frames);
+    if (this.mcpUrl) this.mirror.knowledgeBase = [];
   }
 
-  getMode() {
-    return this.mcpUrl ? 'remote' : 'mirror';
+  getMode() { return this.mcpUrl ? 'remote' : 'mirror'; }
+  get modeLabel() { return MODE_LABEL[this.getMode()]; }
+  get usageMode() {
+    if (!this.mcpUrl) return 'mirror';
+    return this.reportUsage && this.transport.tools?.has('track_token_usage') ? 'remote' : 'local-ledger';
+  }
+  _getDatapackCounts(id) { return counts(this.mirror, id); }
+
+  buildJsonRpcPayload(name, args = {}) {
+    if (!OFFICIAL_MEKO_TOOLS.includes(name)) throw Error(`Unknown Meko tool "${name}"`);
+    return this.transport.payload('tools/call', { name, arguments: args });
   }
 
-  buildJsonRpcPayload(toolName, args = {}) {
-    this._rpcSeq += 1;
-    return {
-      jsonrpc: '2.0',
-      id: `meko-rpc-${this._rpcSeq}`,
-      method: 'tools/call',
-      params: {
-        name: toolName,
-        arguments: args
-      }
-    };
-  }
-
-  async _postRemoteMcp(payload) {
-    const headers = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream'
-    };
-    if (this.token) {
-      headers.Authorization = `Bearer ${this.token}`;
-    }
-
-    const res = await fetch(this.mcpUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload)
+  #reviewTargets(options, scope) {
+    need(options.approved_by, 'approved_by reviewer');
+    const ids = options.memory_ids || [options.memory_id];
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw Error('Invalid memory_ids');
+    return ids.map(id => {
+      const memory = this.mirror.memories.find(m => m.memoryId === id && m.datapackId === options.datapack_id);
+      if (!memory || memory.scope !== scope) throw Error(`No ${scope} memory in this datapack`);
+      return memory;
     });
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`Meko MCP HTTP ${res.status}: ${errBody || res.statusText}`);
-    }
-
-    const contentType = res.headers.get('content-type') || '';
-    let rpcResponse;
-    if (contentType.includes('text/event-stream')) {
-      const sseText = await res.text();
-      const dataLines = sseText
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trim())
-        .filter((line) => line && line !== '[DONE]');
-      if (dataLines.length === 0) {
-        throw new Error('Empty SSE stream from Meko MCP server');
-      }
-      rpcResponse = JSON.parse(dataLines[dataLines.length - 1]);
-    } else {
-      rpcResponse = await res.json();
-    }
-
-    if (rpcResponse.error) {
-      throw new Error(`Meko MCP JSON-RPC error ${rpcResponse.error.code}: ${rpcResponse.error.message}`);
-    }
-
-    const rawResult = rpcResponse.result;
-    if (rawResult?.content && Array.isArray(rawResult.content)) {
-      const textBlock = rawResult.content.find((c) => c.type === 'text' && typeof c.text === 'string');
-      if (textBlock) {
-        try {
-          return JSON.parse(textBlock.text);
-        } catch {
-          return { text: textBlock.text, raw: rawResult };
-        }
-      }
-    }
-    return rawResult;
   }
 
-  _ensureDatapack(datapackId) {
-    const id = datapackId || this.defaultDatapackId;
-    if (!this.mirror.datapacks.has(id)) {
-      this.mirror.datapacks.set(id, {
-        datapackId: id,
-        name: id,
-        description: 'TraceOps YugabyteDB & PostgreSQL Self-Learning Incident Datapack',
-        createdAt: new Date().toISOString(),
-        schemaVersion: 'meko-v1'
-      });
-    }
-    return this.mirror.datapacks.get(id);
+  #setScope(memory, newScope, options) {
+    const previousScope = memory.scope, shared = newScope === 'shared';
+    memory.scope = newScope;
+    memory.blocked = !shared && Boolean(this.mcpUrl);
+    memory.candidateForPromotion = !shared;
+    memory.promotedBy = shared ? options.approved_by : null;
+    memory.promotionNote = options.note || '';
+    const review = { memoryId: memory.memoryId, datapackId: memory.datapackId, previousScope, newScope,
+      approvedBy: options.approved_by, note: memory.promotionNote, localOnly: Boolean(options.localOnly) };
+    this.mirror.reviews.push(review);
+    const trace = this.mirror.decisionTraces.find(t => t.memoryId === memory.memoryId);
+    if (trace) trace.scope = newScope;
+    return { ...review, promotedBy: memory.promotedBy, memory: structuredClone(memory) };
   }
 
-  _executeMirrorTool(toolName, args = {}) {
-    const datapackId = args.datapack_id || args.datapackId || this.defaultDatapackId;
-    const now = new Date().toISOString();
+  revokeMemory(id, { approvedBy, note, datapackId = this.defaultDatapackId } = {}) {
+    const options = { memory_id: id, approved_by: approvedBy, note, datapack_id: datapackId, localOnly: true };
+    const [memory] = this.#reviewTargets(options, 'shared');
+    return this.#setScope(memory, 'private', options);
+  }
 
-    switch (toolName) {
-      case 'datapack_create': {
-        const id = args.datapack_id || args.name || this.defaultDatapackId;
-        const pack = {
-          datapackId: id,
-          name: args.name || id,
-          description: args.description || 'TraceOps Collective Memory Datapack',
-          metadata: args.metadata || {},
-          createdAt: now,
-          schemaVersion: 'meko-v1'
-        };
-        this.mirror.datapacks.set(id, pack);
-        return pack;
-      }
+  restoreRecall(id, { approvedBy, note, datapackId = this.defaultDatapackId } = {}) {
+    const options = { memory_id: id, approved_by: approvedBy, note, datapack_id: datapackId, localOnly: true };
+    const [memory] = this.#reviewTargets(options, 'private');
+    if (!memory.blocked) throw Error('A private memory must go through memory_promote');
+    return this.#setScope(memory, 'shared', options);
+  }
 
-      case 'datapack_list': {
-        return {
-          datapacks: [...this.mirror.datapacks.values()].map((dp) => ({
-            ...dp,
-            counts: this._getDatapackCounts(dp.datapackId)
-          }))
-        };
-      }
+  async callTool(tool, input = {}) {
+    if (!OFFICIAL_MEKO_TOOLS.includes(tool)) throw Error(`Unknown Meko tool "${tool}"`);
+    const o = structuredClone(input);
+    o.datapack_id ??= o.datapackId ?? this.defaultDatapackId;
+    if (tool === 'memory_promote') {
+      const targets = this.#reviewTargets(o, 'private');
+      if (targets.some(m => m.blocked)) throw Error('Use restoreRecall for a local recall block');
+      o.memory_ids = targets.map(m => m.memoryId);
+      o.agent_id ??= targets[0].agentId;
+      o.conversation_id ??= targets[0].conversationId;
+    }
+    if (tool === 'memory_add') {
+      const md = asMetadata(o.metadata);
+      o.agent_id ??= 'meko_agent';
+      o.incident_id ??= md.incidentId;
+      o.title ??= md.title;
+      o.trace_type ??= md.traceType;
+    }
+    if (!this.mcpUrl && tool !== 'conversation_create') {
+      // Compatibility for direct v1 mirror calls outside the orchestrator.
+      o.conversation_id ??= uuid(`implicit/${o.datapack_id}/${o.agent_id}/${o.incident_id}`).replaceAll('-', '');
+    }
+    const args = argumentsFor(tool, o, !!this.mcpUrl);
+    const scope = tool === 'memory_promote' || tool.startsWith('datapack_') || tool === 'knowledgebase_search'
+      || (tool.endsWith('_search') && (o.scope === 'shared' || !o.agent_id)) ? 'shared' : 'private';
+    await this.transport.connect();
+    if (this.transport.tools && !this.transport.tools.has(tool)) throw Error(`MCP server does not advertise ${tool}`);
+    const request = this.buildJsonRpcPayload(tool, args);
+    const seq = this.transport.sequence;
+    return this.transport.exchange(request, { datapackId: o.datapack_id, scope, tokens: args.total_tokens || 0,
+      execute: wire => simulate(this.mirror, tool, wire, o, seq),
+      normalize: data => this.#project(tool, data, o, args, seq)
+    });
+  }
 
+  async recordUsage(options) {
+    if (this.usageMode === 'local-ledger') {
+      const args = { ...options, ...validateUsage(options) };
+      return this.#usage(args, args, 'local-ledger');
+    }
+    return (await this.callTool('track_token_usage', options)).result;
+  }
+
+  #usage(args, o, source) {
+    const entry = { datapackId: o.datapack_id, incidentId: o.incident_id, agentId: o.agent_id, step: o.step,
+      inputTokens: args.input_tokens, outputTokens: args.output_tokens, totalTokens: args.total_tokens, source };
+    this.mirror.tokenUsage.push(entry);
+    return structuredClone(entry);
+  }
+
+  #project(tool, data, o, args, seq) {
+    const store = this.mirror, datapackId = o.datapack_id;
+    const createdAt = data.created_at || (this.mcpUrl ? new Date().toISOString() : new Date(Date.UTC(2026,0,1) + seq*1000).toISOString());
+    const agentId = args.agent_id || 'meko_agent';
+    switch (tool) {
+      case 'datapack_create':
       case 'datapack_describe': {
-        const dp = this._ensureDatapack(datapackId);
-        return {
-          ...dp,
-          counts: this._getDatapackCounts(dp.datapackId),
-          recentSharedRules: this.mirror.memories
-            .filter((m) => m.datapackId === dp.datapackId && m.scope === 'shared')
-            .slice(-5)
-        };
+        const dp = { datapackId: need(data.datapack_id, 'datapack_id'), name: data.name || data.datapack_name,
+          description: data.description || o.description || '', createdAt };
+        store.datapacks.set(dp.datapackId, dp);
+        return { ...dp, counts: counts(store, dp.datapackId) };
       }
-
+      case 'datapack_list': {
+        if (!Array.isArray(data)) throw Error('Invalid datapack_list response');
+        return { datapacks: data.map(dp => ({ datapackId: dp.datapack_id, name: dp.datapack_name || dp.name })) };
+      }
       case 'conversation_create': {
-        this._ensureDatapack(datapackId);
-        const convId = args.conversation_id || makeId('conv');
-        const conv = {
-          conversationId: convId,
-          datapackId,
-          title: args.title || 'Incident War-Room Thread',
-          agentId: args.agent_id || 'triage-agent',
-          createdAt: now,
-          messages: []
-        };
-        this.mirror.conversations.set(convId, conv);
+        const conversationId = need(data.id ?? data.conversation_id, 'conversation id');
+        const conv = store.conversations.get(conversationId) ?? { conversationId, datapackId, agentId,
+          title: data.title, createdAt, updatedAt: createdAt, runId: args.run_id ?? null,
+          sessionId: args.session_id, metadata: data.metadata || {}, messages: [] };
+        store.conversations.set(conversationId, conv);
         return conv;
       }
-
       case 'conversation_add_message': {
-        const conv = this.mirror.conversations.get(args.conversation_id);
-        if (!conv) {
-          throw new Error(`Conversation not found: ${args.conversation_id}`);
+        const conv = store.conversations.get(args.conversation_id);
+        const message = { message_id: need(data.message_id, 'message_id'), conversation_id: args.conversation_id,
+          input: args.input, output: args.output, seed: args.seed, created_at: createdAt };
+        if (conv && !conv.messages.some(m => m.message_id === message.message_id)) {
+          conv.messages.push(message);
+          conv.updatedAt = createdAt;
         }
-        const msg = {
-          messageId: makeId('msg'),
-          role: args.role || 'assistant',
-          agentId: args.agent_id || 'agent',
-          content: args.content || '',
-          metadata: args.metadata || {},
-          createdAt: now
-        };
-        conv.messages.push(msg);
-        return { conversationId: conv.conversationId, message: msg, messageCount: conv.messages.length };
+        return { conversationId: args.conversation_id, message, messageCount: conv?.messages.length };
       }
-
-      case 'conversation_get': {
-        const conv = this.mirror.conversations.get(args.conversation_id);
-        if (!conv) {
-          throw new Error(`Conversation not found: ${args.conversation_id}`);
-        }
-        return conv;
-      }
-
+      case 'conversation_get':
+        return { ...data, conversationId: data.id, messages: data.messages || [] };
       case 'memory_add': {
-        this._ensureDatapack(datapackId);
-        const scope = args.scope === 'shared' ? 'shared' : 'private';
-        const traceType = args.trace_type || args.metadata?.traceType || 'observation';
-        const mem = {
-          memoryId: args.memory_id || makeId('mem'),
-          datapackId,
-          agentId: args.agent_id || 'triage-agent',
-          scope,
-          title: args.title || 'Captured Memory',
-          content: args.content || '',
-          tags: Array.isArray(args.tags) ? args.tags : [],
-          traceType,
-          incidentId: args.incident_id || args.metadata?.incidentId || null,
-          candidateForPromotion: Boolean(args.candidate_for_promotion ?? args.metadata?.candidateForPromotion),
-          confidence: args.confidence ?? 0.9,
-          metadata: args.metadata || {},
-          createdAt: now,
-          promotedAt: scope === 'shared' ? now : null,
-          promotedBy: scope === 'shared' ? (args.promoted_by || 'system') : null
-        };
-        this.mirror.memories.push(mem);
-
-        if (traceType === 'rejected_hypothesis' || traceType === 'verified_fix' || traceType === 'runbook_rule') {
-          this.mirror.decisionTraces.push({
-            traceId: makeId('trace'),
-            datapackId,
-            incidentId: mem.incidentId,
-            agentId: mem.agentId,
-            memoryId: mem.memoryId,
-            status: traceType === 'rejected_hypothesis' ? 'rejected' : (scope === 'shared' ? 'promoted' : 'verified'),
-            title: mem.title,
-            rationale: mem.content,
-            tags: mem.tags,
-            createdAt: now
-          });
-        }
-        return mem;
+        const memoryId = need(data.results?.[0]?.id, 'memory id');
+        if (store.memories.some(m => m.memoryId === memoryId)) throw Error('Duplicate memory id');
+        const memory = { memoryId, datapackId, agentId, conversationId: args.conversation_id, createdAt,
+          incidentId: o.incident_id ?? null, title: o.title || 'Observation', content: args.text,
+          scope: 'private', traceType: o.trace_type || 'observation', tags: o.tags || [], metadata: asMetadata(args.metadata),
+          pair: o.pair ?? null, key: o.key ?? null, round: o.round ?? 0, promotedBy: null, blocked: false,
+          candidateForPromotion: o.candidate_for_promotion ?? true };
+        store.memories.push(memory);
+        if (memory.traceType !== 'observation') store.decisionTraces.push({
+          memoryId, datapackId, agentId, incidentId: memory.incidentId, scope: memory.scope,
+          status: memory.traceType === 'rejected_hypothesis' ? 'rejected' : 'verified',
+          title: memory.title, rationale: memory.content
+        });
+        return memory;
       }
-
-      case 'memory_search': {
-        this._ensureDatapack(datapackId);
-        const query = args.query || '';
-        const scopeFilter = args.scope || 'all';
-        const agentFilter = args.agent_id || null;
-        const limit = args.limit || 8;
-
-        const hits = this.mirror.memories
-          .filter((m) => m.datapackId === datapackId)
-          .filter((m) => {
-            if (scopeFilter === 'shared') return m.scope === 'shared';
-            if (scopeFilter === 'private') return m.scope === 'private' && (!agentFilter || m.agentId === agentFilter);
-            if (agentFilter) return m.scope === 'shared' || m.agentId === agentFilter;
-            return true;
-          })
-          .map((m) => {
-            const boost = m.scope === 'shared' ? 1.25 : 1.0;
-            const score = query
-              ? scoreSemanticMatch(query, `${m.title} ${m.content}`, m.tags, boost)
-              : (m.scope === 'shared' ? 0.95 : 0.75);
-            return { ...m, score };
-          })
-          .filter((m) => !query || m.score > 0.12)
-          .sort((a, b) => b.score - a.score)
-          .slice(0, limit);
-
-        return { datapackId, query, count: hits.length, memories: hits };
-      }
-
       case 'memory_promote': {
-        const mem = this.mirror.memories.find((m) => m.memoryId === args.memory_id);
-        if (!mem) {
-          throw new Error(`Memory not found: ${args.memory_id}`);
-        }
-        mem.scope = 'shared';
-        mem.candidateForPromotion = false;
-        mem.promotedAt = now;
-        mem.promotedBy = args.approved_by || 'human-operator';
-        mem.promotionNote = args.note || 'Approved via Human-in-the-Loop review for cross-agent recall';
-        if (args.tags && Array.isArray(args.tags)) {
-          mem.tags = [...new Set([...mem.tags, ...args.tags])];
-        }
-
-        // Upgrade matching trace node to promoted
-        const trace = this.mirror.decisionTraces.find((t) => t.memoryId === mem.memoryId);
-        if (trace) {
-          trace.status = 'promoted';
-          trace.promotedAt = now;
-          trace.promotedBy = mem.promotedBy;
-        }
-        return {
-          memoryId: mem.memoryId,
-          datapackId: mem.datapackId,
-          previousScope: 'private',
-          newScope: 'shared',
-          promotedBy: mem.promotedBy,
-          promotedAt: mem.promotedAt,
-          memory: mem
-        };
+        const accepted = new Set([...(data.inserted_ids || []), ...(data.updated_ids || [])]);
+        if (!args.memory_ids.every(id => accepted.has(id)) || data.not_found_ids?.length) throw Error('Promotion not acknowledged');
+        const reviews = this.#reviewTargets(o, 'private').map(m => this.#setScope(m, 'shared', o));
+        return { ...reviews[0], reviews };
       }
-
-      case 'artifact_put': {
-        this._ensureDatapack(datapackId);
-        const artifactId = args.artifact_id || makeId('art');
-        const artifact = {
-          artifactId,
-          datapackId,
-          name: args.name || `${artifactId}.txt`,
-          mimeType: args.mime_type || 'text/plain',
-          incidentId: args.incident_id || null,
-          agentId: args.agent_id || 'agent',
-          content: args.content || '',
-          metadata: args.metadata || {},
-          createdAt: now
-        };
-        this.mirror.artifacts.set(artifactId, artifact);
-        return {
-          artifactId: artifact.artifactId,
-          datapackId: artifact.datapackId,
-          name: artifact.name,
-          mimeType: artifact.mimeType,
-          sizeBytes: artifact.content.length,
-          createdAt: artifact.createdAt
-        };
-      }
-
+      case 'context_search':
+      case 'memory_search':
+      case 'knowledgebase_search':
+        return searchView(store, tool, data, o);
+      case 'artifact_put':
       case 'artifact_get': {
-        const art = this.mirror.artifacts.get(args.artifact_id);
-        if (!art) {
-          throw new Error(`Artifact not found: ${args.artifact_id}`);
-        }
-        return art;
+        const hash = need(data.content_hash, 'content_hash');
+        const content = data.content_base64 ?? args.content_base64;
+        if (tool === 'artifact_get' && hash !== args.content_hash) throw Error('Artifact hash mismatch');
+        const bytes = unbase64(content);
+        if (hash !== sha256(bytes)) throw Error('Artifact checksum mismatch');
+        const summary = { artifactId: hash, name: data.filename, mimeType: data.content_type, sizeBytes: bytes.length,
+          datapackId, agentId, createdAt, incidentId: o.incident_id ?? null };
+        const artifact = { ...summary, content: new TextDecoder().decode(bytes) };
+        if (tool === 'artifact_put') store.artifacts.set(datapackId + '/' + hash, { ...artifact, content_base64: content, row: data });
+        return tool === 'artifact_get' ? artifact : summary;
       }
-
-      case 'knowledgebase_search': {
-        this._ensureDatapack(datapackId);
-        const query = args.query || '';
-        const limit = args.limit || 5;
-        const results = this.mirror.knowledgeBase
-          .filter((doc) => doc.datapackId === datapackId || doc.datapackId === 'traceops-yugabyte-warroom')
-          .map((doc) => ({
-            ...doc,
-            score: query ? scoreSemanticMatch(query, `${doc.title} ${doc.content}`, doc.tags, 1.0) : 0.8
-          }))
-          .filter((doc) => !query || doc.score > 0.1)
-          .sort((a, b) => b.score - a.score)
-          .slice(0, limit);
-        return { datapackId, query, count: results.length, documents: results };
-      }
-
-      case 'context_search': {
-        this._ensureDatapack(datapackId);
-        const query = args.query || '';
-        const limit = args.limit || 8;
-        const memHits = this._executeMirrorTool('memory_search', {
-          datapack_id: datapackId,
-          query,
-          scope: args.scope || 'all',
-          agent_id: args.agent_id,
-          limit: 6
-        }).memories.map((m) => ({
-          source: 'memory',
-          id: m.memoryId,
-          scope: m.scope,
-          traceType: m.traceType,
-          title: m.title,
-          snippet: m.content,
-          tags: m.tags,
-          score: m.score
-        }));
-
-        const kbHits = this._executeMirrorTool('knowledgebase_search', {
-          datapack_id: datapackId,
-          query,
-          limit: 4
-        }).documents.map((d) => ({
-          source: 'knowledge_base',
-          id: d.id,
-          scope: 'shared',
-          traceType: 'runbook',
-          title: d.title,
-          snippet: d.content,
-          tags: d.tags,
-          score: d.score
-        }));
-
-        const combined = [...memHits, ...kbHits]
-          .sort((a, b) => b.score - a.score)
-          .slice(0, limit);
-
-        return {
-          datapackId,
-          query,
-          count: combined.length,
-          results: combined,
-          sharedRecallHit: combined.some((c) => c.source === 'memory' && c.scope === 'shared')
-        };
-      }
-
-      case 'track_token_usage': {
-        this._ensureDatapack(datapackId);
-        const inputTokens = Number(args.input_tokens ?? 0);
-        const outputTokens = Number(args.output_tokens ?? 0);
-        const totalTokens = Number(args.total_tokens ?? (inputTokens + outputTokens));
-        const entry = {
-          usageId: makeId('tok'),
-          datapackId,
-          incidentId: args.incident_id || 'INC-UNKNOWN',
-          agentId: args.agent_id || 'agent',
-          step: args.step || 'execution',
-          model: args.model || 'gemini-2.5-flash',
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          baselineTokens: Number(args.baseline_tokens ?? totalTokens),
-          recordedAt: now
-        };
-        this.mirror.tokenUsage.push(entry);
-        return entry;
-      }
-
-      default:
-        throw new Error(`Unsupported Meko MCP tool: ${toolName}`);
+      case 'track_token_usage':
+        if (data.total_tokens != null && args.total_tokens !== data.total_tokens) throw Error('Token acknowledgement mismatch');
+        return this.#usage(args, o, this.getMode());
     }
-  }
-
-  _getDatapackCounts(datapackId) {
-    const mems = this.mirror.memories.filter((m) => m.datapackId === datapackId);
-    return {
-      conversations: [...this.mirror.conversations.values()].filter((c) => c.datapackId === datapackId).length,
-      privateMemories: mems.filter((m) => m.scope === 'private').length,
-      sharedMemories: mems.filter((m) => m.scope === 'shared').length,
-      artifacts: [...this.mirror.artifacts.values()].filter((a) => a.datapackId === datapackId).length,
-      knowledgeBaseDocs: this.mirror.knowledgeBase.length,
-      decisionTraces: this.mirror.decisionTraces.filter((t) => t.datapackId === datapackId).length
-    };
-  }
-
-  /**
-   * Internal helper used by Postmortem Agent to append a verified runbook into the KB.
-   */
-  publishKnowledgeDoc({ datapackId, title, tags, content }) {
-    const id = `KB-${String(this.mirror.knowledgeBase.length + 1).padStart(3, '0')}`;
-    const doc = {
-      id,
-      datapackId: datapackId || this.defaultDatapackId,
-      title,
-      tags: tags || [],
-      content,
-      createdAt: new Date().toISOString()
-    };
-    this.mirror.knowledgeBase.push(doc);
-    return doc;
-  }
-
-  /**
-   * Call any official yugabyte/meko MCP tool with unified envelope & telemetry.
-   */
-  async callTool(toolName, args = {}) {
-    if (!OFFICIAL_MEKO_TOOLS.includes(toolName)) {
-      throw new Error(`Unknown Meko tool "${toolName}". Expected one of: ${OFFICIAL_MEKO_TOOLS.join(', ')}`);
-    }
-
-    const datapackId = args.datapack_id || args.datapackId || this.defaultDatapackId;
-    const requestPayload = this.buildJsonRpcPayload(toolName, { ...args, datapack_id: datapackId });
-    const start = performance.now();
-    let mode = 'mirror';
-    let result;
-
-    if (this.mcpUrl) {
-      try {
-        result = await this._postRemoteMcp(requestPayload);
-        mode = 'remote';
-      } catch (err) {
-        if (!this.fallbackToMirror) throw err;
-        result = this._executeMirrorTool(toolName, { ...args, datapack_id: datapackId });
-        mode = 'mirror-fallback';
-      }
-    } else {
-      result = this._executeMirrorTool(toolName, { ...args, datapack_id: datapackId });
-      mode = 'mirror';
-    }
-
-    const latencyMs = Number(Math.max(1, performance.now() - start).toFixed(2));
-    const envelope = {
-      tool: toolName,
-      datapackId,
-      result,
-      latencyMs,
-      mode,
-      timestamp: new Date().toISOString(),
-      requestPayload
-    };
-
-    this.mirror.toolLog.push({
-      seq: this.mirror.toolLog.length + 1,
-      tool: toolName,
-      datapackId,
-      mode,
-      latencyMs,
-      timestamp: envelope.timestamp,
-      argsSummary: this._summarizeArgs(args),
-      requestPayload,
-      result
-    });
-
-    return envelope;
-  }
-
-  _summarizeArgs(args) {
-    const out = {};
-    for (const [k, v] of Object.entries(args || {})) {
-      if (typeof v === 'string' && v.length > 90) {
-        out[k] = `${v.slice(0, 87)}...`;
-      } else {
-        out[k] = v;
-      }
-    }
-    return out;
   }
 }

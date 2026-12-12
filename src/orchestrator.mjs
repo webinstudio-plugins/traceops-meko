@@ -1,503 +1,265 @@
 import { MekoClient } from './meko-client.mjs';
 import { analyzePostgresWorkload } from './pg-analyzer.mjs';
+import { AGENTS, PAIRS, INCIDENT_SCENARIOS, BENCHMARK_LABEL } from './scenarios.mjs';
+import { aggregate, compare, handoff } from './benchmark.mjs';
+import { canonicalJson, checksum } from './integrity.mjs';
 
-export const INCIDENT_SCENARIOS = {
-  'INC-201': {
-    id: 'INC-201',
-    title: 'Payments Settlement YugabyteDB Hot-Shard & Lock Contention',
-    serviceName: 'payments-settlement',
-    severity: 'SEV-1',
-    phase: 'Cold Start (No Shared Memory Yet)',
-    alert: 'P99 insert latency on payments_settlement_ledger spiked from 14ms to 4,820ms; active checkout connections stalled on lock wait.',
-    sql: `CREATE TABLE payments_settlement_ledger (
-  id BIGSERIAL PRIMARY KEY,
-  merchant_id TEXT NOT NULL,
-  order_id UUID REFERENCES orders(id),
-  amount_cents BIGINT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_settlement_status ON payments_settlement_ledger (status, created_at);
-ALTER TABLE payments_settlement_ledger ADD COLUMN reconciliation_tag TEXT DEFAULT 'v1';`,
-    explain: `Seq Scan on payments_settlement_ledger  (cost=0.00..4912.40 rows=184200 width=96) (actual time=0.042..1842.71 rows=184200 loops=1)
-  Filter: ((status)::text = 'pending'::text)
-  Rows Removed by Filter: 412000
-  Buffers: shared hit=312 read=4600
-Execution Time: 1894.33 ms`
-  },
-  'INC-202': {
-    id: 'INC-202',
-    title: 'Ledger Payouts Warm-Start Recall (Hot-Shard & Blocking DDL)',
-    serviceName: 'ledger-payouts',
-    severity: 'SEV-1',
-    phase: 'Warm Recall (Shared Memory + Decision Trace Active)',
-    alert: 'P99 insert latency on ledger_payouts_batch jumped to 3,910ms during deployment migration; checkout pool queuing.',
-    sql: `CREATE TABLE ledger_payouts_batch (
-  id BIGSERIAL PRIMARY KEY,
-  partner_id TEXT NOT NULL,
-  settlement_id UUID REFERENCES settlements(id),
-  payout_cents BIGINT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_payouts_status ON ledger_payouts_batch (status, created_at);
-ALTER TABLE ledger_payouts_batch ADD COLUMN batch_region TEXT DEFAULT 'us-east';`,
-    explain: `Seq Scan on ledger_payouts_batch  (cost=0.00..3890.10 rows=152400 width=88) (actual time=0.031..1411.20 rows=152400 loops=1)
-  Filter: ((status)::text = 'queued'::text)
-  Rows Removed by Filter: 298000
-  Buffers: shared hit=210 read=3680
-Execution Time: 1455.80 ms`
-  }
-};
+export { AGENTS, PAIRS, INCIDENT_SCENARIOS, BENCHMARK_LABEL };
+const fail = (message, status = 400) => { throw Object.assign(Error(message), { status }); };
+const agentIds = ['triage-agent', 'patch-agent', 'postmortem-agent'];
+const PACK_NAME = 'TraceOps Yugabyte War Room v2';
 
 export class TraceOpsOrchestrator {
+  #init;
+  #busy = false;
   constructor(options = {}) {
     this.meko = options.mekoClient || new MekoClient(options);
-    this.datapackId = options.datapackId || this.meko.defaultDatapackId;
+    this.defaultPack = options.datapackId ?? this.meko.defaultDatapackId;
+    this.datapackId = this.defaultPack;
     this.incidentRuns = {};
-    this.timeline = [];
+    this.rounds = {};
     this.initialized = false;
   }
 
-  async ensureInitialized() {
-    if (this.initialized) return;
-    await this.meko.callTool('datapack_create', {
-      datapack_id: this.datapackId,
-      name: 'TraceOps YugabyteDB War-Room',
-      description: 'Shared memory, rejected hypothesis traces, verified SQL patches, and token telemetry for Postgres/YugabyteDB incidents.'
+  async #exclusive(operation) {
+    if (this.#busy) fail('An incident or review is already in progress', 409);
+    this.#busy = true;
+    try { return await operation(); } finally { this.#busy = false; }
+  }
+
+  async #call(tool, options) {
+    return (await this.meko.callTool(tool, { datapack_id: this.datapackId, ...options })).result;
+  }
+
+  async #initialize() {
+    const live = this.meko.getMode() === 'remote';
+    const control = await this.#call('conversation_create', {
+      title: 'TraceOps control', session_id: 'traceops-control-v2', agent_id: 'traceops-control'
     });
+    const trace = { conversation_id: control.conversationId };
+    if (!live || !this.datapackId) {
+      const list = await this.#call('datapack_list', { ...trace, query: PACK_NAME });
+      const existing = list.datapacks.find(dp => dp.name === PACK_NAME);
+      const selected = existing || await this.#call('datapack_create', { ...trace, name: PACK_NAME });
+      this.datapackId = selected.datapackId;
+    }
+    const pack = await this.#call('datapack_describe', trace);
+    if (pack.datapackId !== this.datapackId) fail('Meko returned a different datapack', 502);
     this.initialized = true;
   }
 
+  async ensureInitialized() {
+    this.#init ??= this.#initialize().catch(error => { this.#init = null; throw error; });
+    return this.#init;
+  }
+
   async reset() {
-    this.meko.resetMirror();
-    this.incidentRuns = {};
-    this.timeline = [];
-    this.initialized = false;
-    await this.ensureInitialized();
-    return this.getState();
+    return this.#exclusive(async () => {
+      if (this.#init) await this.#init;
+      this.meko.resetMirror();
+      this.incidentRuns = {};
+      this.rounds = {};
+      this.initialized = false;
+      this.#init = null;
+      this.datapackId = this.defaultPack;
+      if (!this.meko.mcpUrl) await this.ensureInitialized();
+      return this.getState();
+    });
   }
 
   async runIncident(incidentId = 'INC-201', options = {}) {
-    await this.ensureInitialized();
-    const scenario = INCIDENT_SCENARIOS[incidentId];
-    if (!scenario) {
-      throw new Error(`Unknown incident scenario: ${incidentId}`);
-    }
-
-    if (incidentId === 'INC-201') {
-      return this._runColdStartIncident(scenario, options);
-    }
-    return this._runWarmRecallIncident(scenario, options);
+    return this.#exclusive(async () => {
+      if (!Object.hasOwn(INCIDENT_SCENARIOS, incidentId)) fail('Unknown incident scenario');
+      if (options.autoPromote) fail('Automatic promotion is disabled. Review each memory first.');
+      const transport = this.meko.transport, prior = transport.onFrame;
+      if (options.onFrame) transport.onFrame = options.onFrame;
+      try {
+        await this.ensureInitialized();
+        return await this.#run(INCIDENT_SCENARIOS[incidentId], options);
+      } finally {
+        transport.onFrame = prior;
+      }
+    });
   }
 
-  async _runColdStartIncident(scenario, { autoPromote = false } = {}) {
-    const steps = [];
-    const convRes = await this.meko.callTool('conversation_create', {
-      datapack_id: this.datapackId,
-      title: `${scenario.id}: ${scenario.title}`,
-      agent_id: 'triage-agent'
-    });
-    const convId = convRes.result.conversationId;
-
-    // Step 1: Agent 1 searches context, KB, and memories (no prior shared memory yet)
-    const ctxRes = await this.meko.callTool('context_search', {
-      datapack_id: this.datapackId,
-      query: 'yugabyte bigserial hot shard lock contention concurrent index',
-      agent_id: 'triage-agent',
-      limit: 6
-    });
-    await this.meko.callTool('knowledgebase_search', {
-      datapack_id: this.datapackId,
-      query: 'BIGSERIAL hot shard lock contention',
-      limit: 3
-    });
-    await this.meko.callTool('memory_search', {
-      datapack_id: this.datapackId,
-      query: 'payments_settlement_ledger latency',
-      scope: 'shared',
-      agent_id: 'triage-agent'
-    });
-    steps.push({
-      step: 1,
-      agent: 'Triage Agent',
-      action: 'Initial Context & Memory Lookup (Cold Start)',
-      status: 'completed',
-      detail: `0 prior shared incident memories found; retrieved ${ctxRes.result.count} baseline KB entries.`
-    });
-
-    // Step 2: Hypothesis A (Dead End #1 - rejected)
-    const artHypA = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      name: `${scenario.id}-hyp-a-pool-check.json`,
-      mime_type: 'application/json',
-      content: JSON.stringify({
-        hypothesis: 'HikariCP / PgBouncer max_connections exhaustion',
-        checked: 'pg_stat_activity',
-        finding: 'Idle-in-transaction locks queued on DDL; bumping pool size increased lock wait queue without reducing P99.',
-        verdict: 'REJECTED'
-      }, null, 2)
-    });
-    await this.meko.callTool('memory_add', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      scope: 'private',
-      trace_type: 'rejected_hypothesis',
-      title: 'DEAD END #1: Raising PgBouncer/Hikari pool size worsens lock queue',
-      content: 'Tested increasing pool size on payments_settlement_ledger; connections stacked behind ACCESS EXCLUSIVE DDL lock.',
-      tags: ['dead-end', 'pool-size', 'pgbouncer', 'lock-contention', 'yugabyte']
-    });
-    steps.push({
-      step: 2,
-      agent: 'Triage Agent',
-      action: 'Hypothesis A Failed: Connection Pool Tuning',
-      status: 'rejected',
-      detail: `Logged Rejected Decision Trace + diagnostic artifact (${artHypA.result.artifactId}).`
-    });
-
-    // Step 3: Hypothesis B (Dead End #2 - rejected)
-    const artHypB = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      name: `${scenario.id}-hyp-b-raft-lease.json`,
-      mime_type: 'application/json',
-      content: JSON.stringify({
-        hypothesis: 'Cross-AZ Raft leader lease oscillation',
-        checked: 'yb-tserver tablet metrics',
-        finding: 'Raft heartbeats nominal (<3ms); single tablet CPU pinned at 98% due to sequential BIGSERIAL key range.',
-        verdict: 'REJECTED'
-      }, null, 2)
-    });
-    await this.meko.callTool('memory_add', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      scope: 'private',
-      trace_type: 'rejected_hypothesis',
-      title: 'DEAD END #2: Cross-AZ Raft lease oscillation ruled out',
-      content: 'Raft RTT normal (<3ms). Single tablet saturation caused by monotonic BIGSERIAL PK, not network jitter.',
-      tags: ['dead-end', 'raft-lease', 'network', 'bigserial', 'yugabyte']
-    });
-    steps.push({
-      step: 3,
-      agent: 'Triage Agent',
-      action: 'Hypothesis B Failed: Raft Lease Network Jitter',
-      status: 'rejected',
-      detail: `Logged Rejected Decision Trace + artifact (${artHypB.result.artifactId}).`
-    });
-
-    // Step 4: Static SQL + EXPLAIN analysis isolates root cause
-    const analysis = analyzePostgresWorkload({
-      sql: scenario.sql,
-      explain: scenario.explain,
-      serviceName: scenario.serviceName
-    });
-    const diagArt = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      name: `${scenario.id}-root-cause-analysis.json`,
-      mime_type: 'application/json',
-      content: JSON.stringify(analysis, null, 2)
-    });
-    await this.meko.callTool('memory_add', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'triage-agent',
-      scope: 'private',
-      trace_type: 'verified_fix',
-      title: `Root Cause Isolated (${scenario.id}): BIGSERIAL Hot-Shard + Blocking DDL`,
-      content: analysis.summary,
-      tags: ['yugabyte', 'hot-shard', 'bigserial', 'lock-contention', 'concurrently', 'root-cause']
-    });
-    await this.meko.callTool('conversation_add_message', {
-      datapack_id: this.datapackId,
-      conversation_id: convId,
-      role: 'assistant',
-      agent_id: 'triage-agent',
-      content: `Isolated ${analysis.findingsCount} hazards (Risk ${analysis.riskScore}/100). Artifact: ${diagArt.result.artifactId}`
-    });
-    steps.push({
-      step: 4,
-      agent: 'Triage Agent',
-      action: 'Root Cause Isolated via SQL + EXPLAIN Analyzer',
-      status: 'verified',
-      detail: analysis.summary
-    });
-
-    // Step 5: Agent 2 (Patch & Verify) reads Agent 1's artifact & decision trace, skips dead ends, puts SQL patch & candidate shared memory
-    await this.meko.callTool('datapack_describe', { datapack_id: this.datapackId });
-    await this.meko.callTool('artifact_get', {
-      datapack_id: this.datapackId,
-      artifact_id: diagArt.result.artifactId
-    });
-    const patchArt = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'patch-agent',
-      name: `${scenario.id}-zero-downtime-patch.sql`,
-      mime_type: 'application/sql',
-      content: analysis.safeSqlPatch
-    });
-    const candidateMem = await this.meko.callTool('memory_add', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'patch-agent',
-      scope: 'private',
-      trace_type: 'runbook_rule',
-      candidate_for_promotion: true,
-      title: 'Playbook: YugabyteDB BIGSERIAL Hot-Shard & Non-Concurrent DDL Remediation',
-      content: 'When BIGSERIAL PK + non-concurrent CREATE INDEX / ALTER DEFAULT triggers P99 spikes: SKIP pool size bumps and Raft lease checks. Enforce lock_timeout=2s, CREATE INDEX CONCURRENTLY, and HASH/UUID primary keys.',
-      tags: ['yugabyte', 'postgres', 'hot-shard', 'bigserial', 'lock-contention', 'concurrently', 'seq-scan']
-    });
-
-    if (autoPromote) {
-      await this.promoteMemory(candidateMem.result.memoryId, {
-        approvedBy: 'sre-lead@traceops',
-        note: 'Auto-promoted verified SQL remediation rule to shared memory'
+  async #run(scenario, { pruneRejected = true, onProgress } = {}) {
+    const pair = PAIRS[scenario.pair], incidentId = scenario.id;
+    const cold = pair.cold === incidentId;
+    const round = (this.rounds[pair.id] || 0) + Number(cold);
+    const steps = [], candidates = [], usage = [], conversations = [];
+    const stage = async index => {
+      await onProgress?.({ type: 'stage', index, incidentId, agent: AGENTS[index], steps: structuredClone(steps) });
+      const result = await this.#call('conversation_create', {
+        title: `${incidentId} · ${AGENTS[index]}`, agent_id: agentIds[index], run_id: incidentId
       });
-    }
-
-    steps.push({
-      step: 5,
-      agent: 'Patch & Verify Agent',
-      action: 'Generated Zero-Downtime SQL Patch & Promotion Candidate',
-      status: 'verified',
-      detail: `Saved ${patchArt.result.name} (${patchArt.result.artifactId}); staged memory ${candidateMem.result.memoryId} for Human-in-the-Loop memory_promote.`
-    });
-
-    // Step 6: Agent 3 (Postmortem & Guardrail) records token usage & publishes runbook to KB
-    const tokenRes = await this.meko.callTool('track_token_usage', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'postmortem-agent',
-      step: 'cold-start-full-loop',
-      input_tokens: 6840,
-      output_tokens: 2580,
-      total_tokens: 9420,
-      baseline_tokens: 9420
-    });
-    this.meko.publishKnowledgeDoc({
-      datapackId: this.datapackId,
-      title: `Postmortem ${scenario.id}: Zero-Downtime Hot-Shard & Lock Queue Fix`,
-      tags: ['inc-201', 'yugabyte', 'hot-shard', 'bigserial', 'concurrently', 'lock_timeout'],
-      content: 'Verified fix avoids 2 dead ends (pool size bump, Raft oscillation) and applies HASH/UUID PK + CREATE INDEX CONCURRENTLY + lock_timeout.'
-    });
-    steps.push({
-      step: 6,
-      agent: 'Postmortem & Guardrail Agent',
-      action: 'Token Telemetry & KB Runbook Published',
-      status: 'completed',
-      detail: `Tracked ${tokenRes.result.totalTokens.toLocaleString('en-US')} tokens across 6 steps (2 dead ends).`
-    });
-
-    const runSummary = {
-      incidentId: scenario.id,
-      title: scenario.title,
-      mode: 'cold-start',
-      stepsCount: 6,
-      deadEndsCount: 2,
-      totalTokens: 9420,
-      candidateMemoryId: candidateMem.result.memoryId,
-      patchArtifactId: patchArt.result.artifactId,
-      analysis,
-      steps
+      conversations[index] = { conversation_id: result.conversationId, agent_id: agentIds[index], incident_id: incidentId };
+      return conversations[index];
     };
-    this.incidentRuns[scenario.id] = runSummary;
-    this.timeline.push({ incidentId: scenario.id, at: new Date().toISOString(), summary: runSummary });
-    return runSummary;
-  }
+    const step = (key, index, action, detail, status, cost) => steps.push({
+      step: steps.length + 1, key, agent: AGENTS[index], agentId: agentIds[index], action, detail, status,
+      inputTokens: cost[0], outputTokens: cost[1]
+    });
+    const remember = async (actor, key, title, observation, traceType) => {
+      // A promoted memory can be retrieved as a standalone knowledge chunk.
+      // Include its topic and verdict in the indexed text itself.
+      const verdict = traceType === 'verified_fix' ? 'Verified' : 'Rejected';
+      const text = `${pair.title} · ${verdict} — ${title}. ${observation}`;
+      const item = await this.#call('memory_add', { ...actor, pair: pair.id, round, key, title, text,
+        trace_type: traceType, scope: 'private', candidate_for_promotion: true, tags: pair.query.split(' ') });
+      candidates.push(item.memoryId);
+      return item.memoryId;
+    };
 
-  async _runWarmRecallIncident(scenario, options = {}) {
-    // Ensure INC-201 ran and if its candidate wasn't promoted yet and autoPromote is requested, promote it
-    if (!this.incidentRuns['INC-201']) {
-      await this.runIncident('INC-201', { autoPromote: true });
-    } else if (options.autoPromote) {
-      const pending = this.meko.mirror.memories.find((m) => m.candidateForPromotion && m.scope === 'private');
-      if (pending) {
-        await this.promoteMemory(pending.memoryId, { approvedBy: 'sre-lead@traceops' });
+    const triage = await stage(0);
+    const query = { ...triage, query: pair.query, limit: 30 };
+    // The only private query is confined to the new conversation. Context and
+    // knowledge searches feed recall through reviewed IDs from this round.
+    await this.#call('memory_search', { ...query, scope: 'private', run_id: triage.conversation_id });
+    const approved = new Map();
+    if (!cold) {
+      const context = await this.#call('context_search', { ...query, scope: 'shared' });
+      const kb = await this.#call('knowledgebase_search', { ...query, scope: 'shared' });
+      const ids = new Set(this.incidentRuns[pair.cold]?.candidateMemoryIds || []);
+      for (const m of [...context.memories, ...kb.memories]) {
+        if (m.scope === 'shared' && m.pair === pair.id && m.incidentId === pair.cold
+            && m.round === round && ids.has(m.memoryId) && (m.key === 'fix' || pruneRejected)) approved.set(m.key, m);
       }
     }
+    const fix = approved.get('fix');
+    const skipped = pair.dead.filter(d => approved.has(d.key)).map(d => d.key);
+    step('triage', 0, cold ? 'Open incident' : 'Search reviewed context',
+      cold ? scenario.alert : `${approved.size} approved matches used. ${skipped.length} repeated hypotheses pruned.`,
+      approved.size ? 'promoted' : 'completed', pair.costs.triage);
 
-    const steps = [];
-    const convRes = await this.meko.callTool('conversation_create', {
-      datapack_id: this.datapackId,
-      title: `${scenario.id}: ${scenario.title}`,
-      agent_id: 'triage-agent'
-    });
-
-    // Step 1: Query Meko context_search + shared memory FIRST!
-    const ctxRes = await this.meko.callTool('context_search', {
-      datapack_id: this.datapackId,
-      query: 'bigserial hot shard lock contention concurrently seq scan yugabyte',
-      scope: 'all',
-      agent_id: 'triage-agent',
-      limit: 6
-    });
-    const sharedMemRes = await this.meko.callTool('memory_search', {
-      datapack_id: this.datapackId,
-      query: 'BIGSERIAL hot-shard non-concurrent DDL',
-      scope: 'shared',
-      agent_id: 'triage-agent'
-    });
-
-    const recalledShared = sharedMemRes.result.memories.filter((m) => m.scope === 'shared');
-    const sharedRecallHit = recalledShared.length > 0;
-
-    steps.push({
-      step: 1,
-      agent: 'Triage Agent (Warm Recall)',
-      action: sharedRecallHit
-        ? 'Recalled Promoted Shared Rule + Rejected Dead-End Traces'
-        : 'Context Search Completed (Shared Rule Not Yet Promoted)',
-      status: sharedRecallHit ? 'promoted' : 'completed',
-      detail: sharedRecallHit
-        ? `Immediate hit on "${recalledShared[0].title}" (score ${recalledShared[0].score}). Skipped PgBouncer & Raft dead ends.`
-        : `Found ${ctxRes.result.count} context items. Promote INC-201 memory first for maximum speedup.`
-    });
-
-    // Step 2: Immediate SQL + EXPLAIN verification + Zero-downtime Patch + Token Accounting
-    const analysis = analyzePostgresWorkload({
-      sql: scenario.sql,
-      explain: scenario.explain,
-      serviceName: scenario.serviceName
-    });
-    const patchArt = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'patch-agent',
-      name: `${scenario.id}-recalled-zero-downtime-patch.sql`,
-      mime_type: 'application/sql',
-      content: analysis.safeSqlPatch
-    });
-    await this.meko.callTool('conversation_add_message', {
-      datapack_id: this.datapackId,
-      conversation_id: convRes.result.conversationId,
-      role: 'assistant',
-      agent_id: 'patch-agent',
-      content: `Applied recalled playbook to ${scenario.serviceName}. Zero dead ends; patch artifact ${patchArt.result.artifactId}.`
-    });
-    const totalTokens = sharedRecallHit ? 2680 : 5940;
-    const tokenRes = await this.meko.callTool('track_token_usage', {
-      datapack_id: this.datapackId,
-      incident_id: scenario.id,
-      agent_id: 'postmortem-agent',
-      step: 'warm-recall-fast-path',
-      input_tokens: sharedRecallHit ? 1890 : 4200,
-      output_tokens: sharedRecallHit ? 790 : 1740,
-      total_tokens: totalTokens,
-      baseline_tokens: 9420
-    });
-
-    steps.push({
-      step: 2,
-      agent: 'Patch & Guardrail Agent',
-      action: 'Verified SQL Patch Applied in Single Fast-Path',
-      status: 'verified',
-      detail: `Patch ${patchArt.result.name} generated with 0 dead ends (${tokenRes.result.totalTokens.toLocaleString('en-US')} tokens).`
-    });
-
-    const runSummary = {
-      incidentId: scenario.id,
-      title: scenario.title,
-      mode: sharedRecallHit ? 'warm-recall' : 'partial-recall',
-      sharedRecallHit,
-      recalledMemoryIds: recalledShared.map((m) => m.memoryId),
-      stepsCount: 2,
-      deadEndsCount: 0,
-      totalTokens,
-      patchArtifactId: patchArt.result.artifactId,
-      analysis,
-      steps
-    };
-    this.incidentRuns[scenario.id] = runSummary;
-    this.timeline.push({ incidentId: scenario.id, at: new Date().toISOString(), summary: runSummary });
-    return runSummary;
-  }
-
-  async promoteMemory(memoryId, { approvedBy = 'human-sre@traceops', note } = {}) {
-    await this.ensureInitialized();
-    const res = await this.meko.callTool('memory_promote', {
-      datapack_id: this.datapackId,
-      memory_id: memoryId,
-      approved_by: approvedBy,
-      note: note || 'Promoted from private agent trace to collective shared memory'
-    });
-    return res.result;
-  }
-
-  async analyzeCustomSql({ sql, explain, title = 'custom-migration' }) {
-    await this.ensureInitialized();
-    const ctx = await this.meko.callTool('context_search', {
-      datapack_id: this.datapackId,
-      query: `${title} ${sql} ${explain}`,
-      limit: 4
-    });
-    const analysis = analyzePostgresWorkload({ sql, explain, serviceName: title });
-    const art = await this.meko.callTool('artifact_put', {
-      datapack_id: this.datapackId,
-      incident_id: 'CUSTOM',
-      agent_id: 'triage-agent',
-      name: `${title.replace(/[^a-z0-9_-]/gi, '_')}-patch.sql`,
-      mime_type: 'application/sql',
-      content: analysis.safeSqlPatch
-    });
-    return {
-      analysis,
-      recalledContext: ctx.result.results,
-      patchArtifactId: art.result.artifactId
-    };
-  }
-
-  getBenchmark() {
-    const cold = this.incidentRuns['INC-201'];
-    const warm = this.incidentRuns['INC-202'];
-    if (!cold || !warm) {
-      return {
-        ready: false,
-        coldStartTokens: cold?.totalTokens ?? null,
-        warmRecallTokens: warm?.totalTokens ?? null,
-        tokenSavingsPct: null,
-        stepsBefore: cold?.stepsCount ?? null,
-        stepsAfter: warm?.stepsCount ?? null,
-        deadEndsBefore: cold?.deadEndsCount ?? null,
-        deadEndsAfter: warm?.deadEndsCount ?? null
-      };
+    for (const d of pair.dead) {
+      if (approved.has(d.key)) continue;
+      if (cold) await remember(triage, d.key, d.title, d.detail, 'rejected_hypothesis');
+      step(d.key, 0, d.title, d.detail, 'rejected', d.cost);
     }
-    const tokenSavingsPct = Number((((cold.totalTokens - warm.totalTokens) / cold.totalTokens) * 100).toFixed(1));
-    return {
-      ready: true,
-      coldStartTokens: cold.totalTokens,
-      warmRecallTokens: warm.totalTokens,
-      tokenSavingsPct,
-      stepsBefore: cold.stepsCount,
-      stepsAfter: warm.stepsCount,
-      deadEndsBefore: cold.deadEndsCount,
-      deadEndsAfter: warm.deadEndsCount
+
+    const analysis = analyzePostgresWorkload(scenario);
+    if (!pair.checks.every(rule => analysis.findings.some(f => f.id === rule))) fail('Scenario evidence did not verify', 500);
+    if (!fix) step('diagnose', 0, pair.cause, pair.evidence, 'verified', pair.costs.diagnose);
+    const diagnostic = await this.#call('artifact_put', { ...triage, filename: incidentId + '-diagnosis.json',
+      content: canonicalJson(analysis), content_type: 'application/json' });
+    await this.#call('conversation_add_message', { ...triage, input: scenario.alert,
+      output: `${analysis.summary}. Evidence ${diagnostic.artifactId}` });
+
+    const patcher = await stage(1);
+    const artifact = await this.#call('artifact_get', { ...patcher, content_hash: diagnostic.artifactId });
+    const { checksum: digest, ...report } = JSON.parse(artifact.content);
+    if (digest !== analysis.checksum || checksum(report) !== digest) fail('Diagnosis checksum mismatch', 502);
+    if (!fix) step('design', 1, 'Prepare runbook', pair.runbook, 'verified', pair.costs.design);
+    const patch = await this.#call('artifact_put', { ...patcher, filename: incidentId + '-proposal.sql',
+      content_type: 'application/sql', content: scenario.patch });
+    const patchAnalysis = analyzePostgresWorkload({ sql: scenario.patch });
+    if (patchAnalysis.findings.length) fail('Proposed patch failed static checks', 500);
+    const candidateMemoryId = cold ? await remember(patcher, 'fix', pair.remedy, pair.runbook, 'verified_fix') : null;
+    const rule = fix?.content || pair.runbook;
+    step('verify', 1, fix ? 'Verify recalled runbook' : 'Verify proposed patch', rule, 'verified', pair.costs.verify);
+    await this.#call('conversation_add_message', { ...patcher, input: diagnostic.artifactId,
+      output: `Static checks passed for ${patch.artifactId}. No database execution.` });
+    const thread = await this.#call('conversation_get', { ...patcher, include_messages: true });
+    if (!thread.messages.some(msg => msg.output?.includes(patch.artifactId))) fail('Patch handoff could not be verified', 502);
+
+    const postmortem = await stage(2);
+    for (const s of steps) {
+      const entry = await this.meko.recordUsage({
+        ...postmortem, datapack_id: this.datapackId, agent_id: s.agentId, step: s.key,
+        name: `benchmark/${incidentId}/${s.key}`, input_tokens: s.inputTokens, output_tokens: s.outputTokens,
+        total_tokens: s.inputTokens + s.outputTokens, model: 'traceops-protocol-fixture-v2'
+      });
+      usage.push(entry);
+    }
+    const totalTokens = usage.reduce((sum, u) => sum + u.totalTokens, 0);
+    const deadEndsCount = steps.filter(s => s.status === 'rejected').length;
+    await this.#call('conversation_add_message', { ...postmortem, input: 'Close the deterministic protocol trace',
+      output: `${steps.length} steps, ${deadEndsCount} dead ends, ${totalTokens} fixture tokens.` });
+    const run = {
+      incidentId, pair: pair.id, round, title: scenario.title, serviceName: scenario.serviceName,
+      mode: cold ? 'cold-start' : !approved.size ? 'recall-miss' : fix && skipped.length === pair.dead.length ? 'warm-recall' : 'partial-recall',
+      sharedRecallHit: approved.size > 0, recalledMemoryIds: [...approved.values()].map(m => m.memoryId),
+      candidateMemoryId, candidateMemoryIds: candidates, skipped, pruneRejected: cold ? false : pruneRejected,
+      stepsCount: steps.length, deadEndsCount, totalTokens, steps, usage, analysis, patchArtifactId: patch.artifactId,
+      diagnosticArtifactId: diagnostic.artifactId, conversationIds: conversations.map(c => c.conversation_id)
     };
+    if (cold) {
+      this.rounds[pair.id] = round;
+      delete this.incidentRuns[pair.warm];
+    }
+    this.incidentRuns[incidentId] = run;
+    return structuredClone(run);
+  }
+
+  async #review(memoryIds, { approvedBy, note } = {}, revoke) {
+    return this.#exclusive(async () => {
+      if (typeof approvedBy !== 'string' || !approvedBy.trim()) fail('A human reviewer is required');
+      if (!Array.isArray(memoryIds) || !memoryIds.length || new Set(memoryIds).size !== memoryIds.length) fail('Select unique memories');
+      const targets = memoryIds.map(id => {
+        const memory = this.meko.mirror.memories.find(m => m.memoryId === id);
+        if (!memory || !this.incidentRuns[memory.incidentId]?.candidateMemoryIds.includes(id)) fail('Unknown or archived memory', 404);
+        if (memory.scope !== (revoke ? 'shared' : 'private')) fail('Review is stale', 409);
+        return memory;
+      });
+      const reviewed = [];
+      for (const m of targets) {
+        const policy = { approvedBy, note, datapackId: this.datapackId };
+        const result = revoke ? this.meko.revokeMemory(m.memoryId, policy)
+          : m.blocked ? this.meko.restoreRecall(m.memoryId, policy)
+          : await this.#call('memory_promote', { memory_ids: [m.memoryId], approved_by: approvedBy,
+            note, conversation_id: m.conversationId, agent_id: m.agentId });
+        reviewed.push(result);
+        // Never leave a comparison claiming the previous policy is current.
+        delete this.incidentRuns[PAIRS[m.pair].warm];
+      }
+      return reviewed;
+    });
+  }
+
+  async promoteMemory(id, options) { return (await this.#review([id], options, false))[0]; }
+  async promoteMemories(ids, options) { return this.#review(ids, options, false); }
+  async revokeMemory(id, options) { return (await this.#review([id], options, true))[0]; }
+
+  async analyzeCustomSql({ sql = '', explain = '', title = 'custom-migration', share = false } = {}) {
+    return this.#exclusive(async () => {
+      const analysis = analyzePostgresWorkload({ sql, explain, serviceName: title });
+      if (this.meko.mcpUrl && !share) return { analysis, recalledContext: [], patchArtifactId: null };
+      await this.ensureInitialized();
+      const agent_id = 'triage-agent';
+      const { conversationId } = await this.#call('conversation_create', { title, agent_id });
+      const trace = { conversation_id: conversationId, agent_id, incident_id: 'CUSTOM' };
+      const ctx = await this.#call('context_search', { ...trace, scope: 'shared',
+        query: analysis.findings.map(f => f.title).join(' ') || 'SQL review', limit: 4 });
+      const art = await this.#call('artifact_put', { ...trace, filename: `${title.replace(/[^\w-]/g, '_')}-patch.sql`,
+        content_type: 'application/sql', content: analysis.safeSqlPatch });
+      return { analysis, recalledContext: ctx.results, patchArtifactId: art.artifactId };
+    });
+  }
+
+  getBenchmark(pairId = 'A') {
+    if (!Object.hasOwn(PAIRS, pairId)) fail('Invalid pair');
+    const pair = PAIRS[pairId];
+    return compare(this.incidentRuns[pair.cold], this.incidentRuns[pair.warm]);
   }
 
   getState() {
     const m = this.meko.mirror;
-    return {
-      mode: this.meko.getMode(),
-      mcpUrl: this.meko.mcpUrl || null,
-      datapackId: this.datapackId,
-      datapack: m.datapacks.get(this.datapackId) || null,
-      counts: this.meko._getDatapackCounts(this.datapackId),
-      memories: [...m.memories],
-      decisionTraces: [...m.decisionTraces],
-      knowledgeBase: [...m.knowledgeBase],
-      artifacts: [...m.artifacts.values()],
-      conversations: [...m.conversations.values()],
-      tokenUsage: [...m.tokenUsage],
-      toolLog: [...m.toolLog].slice(-40),
-      incidentRuns: this.incidentRuns,
-      benchmark: this.getBenchmark()
-    };
+    const benchmarks = Object.fromEntries(Object.keys(PAIRS).map(id => [id, this.getBenchmark(id)]));
+    const active = new Set(Object.values(this.incidentRuns).flatMap(run => run.candidateMemoryIds));
+    const memories = m.memories.filter(memory => active.has(memory.memoryId));
+    const counts = this.meko._getDatapackCounts(this.datapackId);
+    counts.sharedMemories = memories.filter(item => item.scope === 'shared').length;
+    counts.privateMemories = memories.length - counts.sharedMemories;
+    counts.decisionTraces = memories.length;
+    return structuredClone({
+      mode: this.meko.getMode(), modeLabel: this.meko.modeLabel, usageMode: this.meko.usageMode,
+      mcpUrl: this.meko.mcpUrl || null, datapackId: this.datapackId, datapack: m.datapacks.get(this.datapackId) || null,
+      counts, memories, reviews: m.reviews, decisionTraces: m.decisionTraces.filter(t => active.has(t.memoryId)),
+      knowledgeBase: m.knowledgeBase, artifacts: [...m.artifacts.values()].map(({ row, content_base64, ...art }) => art),
+      conversations: [...m.conversations.values()], tokenUsage: m.tokenUsage, toolLog: m.toolLog,
+      incidentRuns: this.incidentRuns, benchmark: benchmarks.A, benchmarks, aggregate: aggregate(benchmarks)
+    });
   }
+
+  exportPacket() { return handoff(this.getState()); }
 }
