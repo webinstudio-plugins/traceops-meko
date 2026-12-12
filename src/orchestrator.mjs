@@ -101,9 +101,9 @@ export class TraceOpsOrchestrator {
     });
     const remember = async (actor, key, title, observation, traceType) => {
       // A promoted memory can be retrieved as a standalone knowledge chunk.
-      // Include its topic and verdict in the indexed text itself.
+      // Include its topic, verdict, and symptom signature in the indexed text itself.
       const verdict = traceType === 'verified_fix' ? 'Verified' : 'Rejected';
-      const text = `${pair.title} · ${verdict} — ${title}. ${observation}`;
+      const text = `${pair.title} · ${verdict} — ${title}. ${observation} Symptoms: ${pair.query}.`;
       const item = await this.#call('memory_add', { ...actor, pair: pair.id, round, key, title, text,
         trace_type: traceType, scope: 'private', candidate_for_promotion: true, tags: pair.query.split(' ') });
       candidates.push(item.memoryId);
