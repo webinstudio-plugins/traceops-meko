@@ -3,7 +3,7 @@
 **ContextCon: Remember Everything (YugabyteDB / Meko)** entry built with **Node.js `>= 22`**, **zero external runtime npm dependencies**, a **`$0` 24/7 GitHub Pages War-Room**, and a **real `yugabyte/meko` Streamable HTTP JSON-RPC 2.0 MCP client** verified in CI against the official `meko-v1.20261210.0` binary.
 
 - **Live Interactive War-Room (GitHub Pages):** [https://webinstudio-plugins.github.io/traceops-meko/](https://webinstudio-plugins.github.io/traceops-meko/)
-- **Live Demo Video (YouTube):** [https://youtu.be/ZtC0dKMYQ9c](https://youtu.be/ZtC0dKMYQ9c)
+- **Live Demo Video (YouTube):** [https://youtu.be/pBgzJre8eAk](https://youtu.be/pBgzJre8eAk)
 - **GitHub Repository:** [https://github.com/webinstudio-plugins/traceops-meko](https://github.com/webinstudio-plugins/traceops-meko)
 
 ![TraceOps v2.0 Incident War-Room & Causal Decision Trace Graph](./assets/01_war_room_decision_graph.png)
